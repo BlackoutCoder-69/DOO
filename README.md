@@ -48,9 +48,8 @@ External recon modules are optional depending on the stages you run. `doo --chec
 ### 1. Get the code
 
 ```bash
-git clone https://github.com/<your-username>/doo.git
-cd doo
-chmod +x install.sh
+git clone https://github.com/BlackoutCoder-69/DOO.git
+cd DOO
 ```
 
 ### 2. Automated install (recommended)
