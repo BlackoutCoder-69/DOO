@@ -98,16 +98,17 @@ banner() {
   printf '%s' "$C_C"
   cat <<'BANNER'
     /\     /\
-  /  '---'  \
- |  (O) (O)  |
- |     v     |
-  |  v v v  |
-  |   v v   |
-   \_______/
+  /  '---'  \        ██████╗   ██████╗   ██████╗
+ |  (O) (O)  |      ██╔══██╗ ██╔═══██╗ ██╔═══██╗
+ |     v     |      ██║  ██║ ██║   ██║ ██║   ██║
+  |  v v v  |       ██║  ██║ ██║   ██║ ██║   ██║
+  |   v v   |       ██████╔╝ ╚██████╔╝ ╚██████╔╝
+   \_______/        ╚═════╝   ╚═════╝   ╚═════╝
 =====m===m=====
 BANNER
   printf '%s' "$C_RESET"
-  printf "  ${C_B}doo${C_RESET} ${C_DIM}dns recon orchestrator v%s${C_RESET}\n\n" "$VERSION"
+  printf "  ${C_B}DNS Recon Orchestrator${C_RESET} ${C_DIM}v%s${C_RESET}\n" "$VERSION"
+  printf "  ${C_DIM}authorized recon only${C_RESET}\n\n"
 }
 
 die() { printf '%s[-]%s %s\n' "$C_R" "$C_RESET" "$*" >&2; exit 1; }
