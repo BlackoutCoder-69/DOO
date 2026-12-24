@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-VERSION="1.2"
+VERSION="2.0"
 SOURCE="${BASH_SOURCE[0]}"
 while [ -L "$SOURCE" ]; do
   DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
@@ -9,7 +9,8 @@ while [ -L "$SOURCE" ]; do
   [[ $SOURCE != /* ]] && SOURCE="$DIR/$SOURCE"
 done
 SCRIPT_DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
-# backend (supports packaged and dev names)
+
+# backend
 if [ -f "$SCRIPT_DIR/recon.sh" ]; then
   RECON="$SCRIPT_DIR/recon.sh"
 elif [ -f "$SCRIPT_DIR/1.sh" ]; then
@@ -21,24 +22,34 @@ fi
 C_RESET=$'\033[0m'; C_B=$'\033[1m'; C_DIM=$'\033[2m'
 C_G=$'\033[32m'; C_Y=$'\033[33m'; C_R=$'\033[31m'; C_C=$'\033[36m'; C_M=$'\033[35m'
 
-STAGES=(whois dns fingerprint subdomains resolve subjack dnsreaper merge_takeover takeover_proof live urls ports takeovers webmisconfig report)
+STAGES=(
+  whois dns subdomains wildcard resolve fingerprint waf
+  takeover_a takeover_b merge_takeover takeover_proof
+  live screenshot urls js_extract ports vuln_scan webmisconfig
+  validate report
+)
 
 stage_label() {
   case "$1" in
     whois) echo "whois" ;;
     dns) echo "dns" ;;
-    fingerprint) echo "fingerprint" ;;
     subdomains) echo "subdomains" ;;
+    wildcard) echo "wildcard-filter" ;;
     resolve) echo "resolve" ;;
-    subjack) echo "takeover-a" ;;
-    dnsreaper) echo "takeover-b" ;;
+    fingerprint) echo "fingerprint" ;;
+    waf) echo "waf-detect" ;;
+    takeover_a) echo "takeover-a" ;;
+    takeover_b) echo "takeover-b" ;;
     merge_takeover) echo "merge-takeover" ;;
     takeover_proof) echo "takeover-proof" ;;
     live) echo "live-probe" ;;
+    screenshot) echo "screenshot" ;;
     urls) echo "url-collect" ;;
+    js_extract) echo "js-extract" ;;
     ports) echo "port-scan" ;;
-    takeovers) echo "template-scan" ;;
+    vuln_scan) echo "vuln-scan" ;;
     webmisconfig) echo "web-misconfig" ;;
+    validate) echo "cross-validate" ;;
     report) echo "report" ;;
     *) echo "$1" ;;
   esac
@@ -50,7 +61,7 @@ tool_label() {
     whois) echo "whois-module" ;;
     dig) echo "dns-module" ;;
     dnsrecon) echo "dns-enum-module" ;;
-    whatweb) echo "fingerprint-module" ;;
+    whatweb) echo "fingerprint-module-a" ;;
     subfinder) echo "subdomain-source-a" ;;
     amass) echo "subdomain-source-b" ;;
     curl) echo "http-client" ;;
@@ -58,12 +69,19 @@ tool_label() {
     dnsx) echo "resolver-module" ;;
     subjack) echo "takeover-module-a" ;;
     dnsreaper) echo "takeover-module-b" ;;
-    httpx) echo "live-probe-module" ;;
+    httpx) echo "probe-module" ;;
     gau) echo "url-source-a" ;;
     waybackurls) echo "url-source-b" ;;
+    katana) echo "crawler-module" ;;
     nmap) echo "port-scan-module" ;;
-    nuclei) echo "template-scan-module" ;;
+    nuclei) echo "vuln-scan-module" ;;
     nikto) echo "web-misconfig-module" ;;
+    wafw00f) echo "waf-detect-module" ;;
+    gowitness) echo "screenshot-module-a" ;;
+    aquatone) echo "screenshot-module-b" ;;
+    shuffledns) echo "bruteforce-module-a" ;;
+    puredns) echo "bruteforce-module-b" ;;
+    hakrawler) echo "crawler-module-b" ;;
     *) echo "$1" ;;
   esac
 }
@@ -71,7 +89,7 @@ tool_label() {
 # session settings
 TARGET=""
 SCAN_TYPE="auto"     # auto|web|ip
-INTENSITY="normal"   # quick|normal|insane
+INTENSITY="normal"   # quick|normal|deep|insane
 
 # tool/env defaults
 resolve_dnsreaper_dir() {
@@ -82,11 +100,7 @@ resolve_dnsreaper_dir() {
       return 0
     fi
   done
-  if [ -n "${DNSREAPER_DIR:-}" ]; then
-    printf '%s' "$DNSREAPER_DIR"
-  else
-    printf '%s' "$HOME/tools/dnsReaper"
-  fi
+  printf '%s' "${DNSREAPER_DIR:-$HOME/tools/dnsReaper}"
 }
 DNSREAPER_DIR="$(resolve_dnsreaper_dir)"
 export DNSREAPER_DIR
@@ -108,7 +122,7 @@ banner() {
 BANNER
   printf '%s' "$C_RESET"
   printf "  ${C_B}DNS Recon Orchestrator${C_RESET} ${C_DIM}v%s${C_RESET}\n" "$VERSION"
-  printf "  ${C_DIM}authorized recon only${C_RESET}\n\n"
+  printf "  ${C_DIM}modular engine | authorized recon only${C_RESET}\n\n"
 }
 
 die() { printf '%s[-]%s %s\n' "$C_R" "$C_RESET" "$*" >&2; exit 1; }
@@ -117,6 +131,8 @@ have() { command -v "$1" >/dev/null 2>&1; }
 need_recon() {
   [ -f "$RECON" ] || die "backend not found: $RECON"
   [ -x "$RECON" ] || chmod +x "$RECON"
+  # ensure modules dir exists
+  [ -d "$SCRIPT_DIR/modules" ] || die "modules directory not found: $SCRIPT_DIR/modules"
 }
 
 pause() { printf "\n${C_DIM}Press Enter to continue...${C_RESET}"; read -r _; }
@@ -152,39 +168,24 @@ normalize_target() {
 
 settings_bar() {
   local t_disp="${TARGET:-<not set>}"
-  printf "  ${C_DIM}┌──────────────────────────────────────────────────────────┐${C_RESET}\n"
+  printf "  ${C_DIM}┌────────────────────────────────────────────────────────────────┐${C_RESET}\n"
   printf "  ${C_DIM}│${C_RESET} ${C_B}Target${C_RESET}: %-18s ${C_DIM}│${C_RESET} ${C_B}Type${C_RESET}: %-8s ${C_DIM}│${C_RESET} ${C_B}Intensity${C_RESET}: %-7s ${C_DIM}│${C_RESET}\n" \
     "$t_disp" "$SCAN_TYPE" "$INTENSITY"
-  printf "  ${C_DIM}└──────────────────────────────────────────────────────────┘${C_RESET}\n\n"
+  printf "  ${C_DIM}└────────────────────────────────────────────────────────────────┘${C_RESET}\n\n"
 }
 
 show_stages() {
-  printf "  ${C_B}%-4s %-18s %-4s %-18s %-4s %-18s${C_RESET}\n" "#" "Stage" "#" "Stage" "#" "Stage"
+  printf "  ${C_B}%-4s %-20s %-4s %-20s %-4s %-20s${C_RESET}\n" "#" "Stage" "#" "Stage" "#" "Stage"
   local i
   for i in "${!STAGES[@]}"; do
-    printf "  ${C_DIM}%2d${C_RESET}  %-18s" "$((i+1))" "${STAGES[$i]}"
+    printf "  ${C_DIM}%2d${C_RESET}  %-20s" "$((i+1))" "$(stage_label "${STAGES[$i]}")"
     if (( (i+1) % 3 == 0 )); then printf '\n'; fi
   done
   printf '\n'
-  printf "  ${C_DIM}Profiles: quick=1-5,10,15  normal=1-15  insane=1-15+force${C_RESET}\n\n"
+  printf "  ${C_DIM}Profiles: quick=core  normal=1-20  deep=1-20+APIs  insane=1-20+force${C_RESET}\n\n"
 }
 
 # ---------- preflight / env verify ----------
-
-have_any() {
-  local IFS=':' t
-  for t in $1; do
-    if [ "$t" = "subjack" ]; then
-      [ -x "$SUBJACK_BIN" ] && return 0
-      command -v subjack >/dev/null 2>&1 && return 0
-    elif [ "$t" = "dnsreaper" ]; then
-      [ -f "$DNSREAPER_DIR/main.py" ] && return 0
-    else
-      command -v "$t" >/dev/null 2>&1 && return 0
-    fi
-  done
-  return 1
-}
 
 check_tool() {
   local name="$1" optional="${2:-0}"
@@ -207,14 +208,14 @@ check_tool() {
   esac
   local dname; dname="$(tool_label "$name")"
   if [ $found -eq 1 ]; then
-    printf "  ${C_G}[OK]${C_RESET} %-20s ready\n" "$dname"
+    printf "  ${C_G}[OK]${C_RESET} %-24s ready\n" "$dname"
     return 0
   else
     if [ "$optional" = "1" ]; then
-      printf "  ${C_Y}[!!]${C_RESET} %-20s missing (optional for selected stages)\n" "$dname"
+      printf "  ${C_Y}[!!]${C_RESET} %-24s missing (optional)\n" "$dname"
       return 0
     else
-      printf "  ${C_R}[XX]${C_RESET} %-20s missing\n" "$dname"
+      printf "  ${C_R}[XX]${C_RESET} %-24s missing\n" "$dname"
       return 1
     fi
   fi
@@ -223,61 +224,75 @@ check_tool() {
 ensure_dnsreaper_venv() {
   local dir="$DNSREAPER_DIR"
   if [ ! -f "$dir/main.py" ]; then
-    printf "  ${C_Y}[!!]${C_RESET} %-20s not found (set DNSREAPER_DIR to module path)\n" "takeover-module-b"
+    printf "  ${C_Y}[!!]${C_RESET} %-24s not found\n" "takeover-module-b"
     return 0
   fi
   local py="$dir/venv/bin/python"
   if [ -x "$py" ]; then
     if "$py" -c "import dns, requests, boto3, cloudflare, colorama, msrestazure" >/dev/null 2>&1; then
-      printf "  ${C_G}[OK]${C_RESET} %-20s venv ready\n" "takeover-module-b-env"
+      printf "  ${C_G}[OK]${C_RESET} %-24s venv ready\n" "takeover-module-b-env"
       return 0
     else
-      printf "  ${C_Y}[*]${C_RESET} takeover module B env missing deps; installing requirements...\n"
+      printf "  ${C_Y}[*]${C_RESET} takeover module B env deps missing; installing...\n"
     fi
   else
     printf "  ${C_Y}[*]${C_RESET} takeover module B env not found; creating...\n"
   fi
 
   if ! command -v python3 >/dev/null 2>&1; then
-    printf "  ${C_R}[XX]${C_RESET} python3 required to create dnsReaper venv\n"
+    printf "  ${C_R}[XX]${C_RESET} python3 required\n"
     return 1
   fi
 
   if [ ! -x "$dir/venv/bin/python" ]; then
     python3 -m venv "$dir/venv" >/tmp/doo_venv.log 2>&1 || {
-      printf "  ${C_R}[XX]${C_RESET} failed to create venv (see /tmp/doo_venv.log)\n"
+      printf "  ${C_R}[XX]${C_RESET} venv creation failed\n"
       return 1
     }
   fi
 
   "$dir/venv/bin/pip" install --disable-pip-version-check -r "$dir/requirements.txt" >/tmp/doo_pip.log 2>&1 || {
-    printf "  ${C_R}[XX]${C_RESET} pip install failed (see /tmp/doo_pip.log)\n"
+    printf "  ${C_R}[XX]${C_RESET} pip install failed\n"
     return 1
   }
 
   if "$dir/venv/bin/python" -c "import dns, requests" >/dev/null 2>&1; then
-    printf "  ${C_G}[OK]${C_RESET} %-20s deps installed\n" "takeover-module-b-env"
-    return 0
+    printf "  ${C_G}[OK]${C_RESET} %-24s deps installed\n" "takeover-module-b-env"
   else
-    printf "  ${C_R}[XX]${C_RESET} takeover module B deps still not importable\n"
+    printf "  ${C_R}[XX]${C_RESET} deps not importable\n"
     return 1
   fi
 }
 
 preflight() {
-  local from="${1:-1}" to="${2:-15}" skip="${3:-}"
+  local from="${1:-1}" to="${2:-${#STAGES[@]}}" skip="${3:-}"
   local -a sel=()
   local name
   while IFS= read -r name; do [ -n "$name" ] && sel+=("$name"); done < <(selected_stages "$from" "$to" "$skip")
 
   printf "${C_B}[*] Preflight: verifying modules/tools${C_RESET}\n"
-  printf "${C_DIM}    target=%s type=%s intensity=%s${C_RESET}\n\n" "${TARGET:-<unset>}" "$SCAN_TYPE" "$INTENSITY"
+  printf "${C_DIM}    target=%s type=%s intensity=%s${C_RESET}\n" "${TARGET:-<unset>}" "$SCAN_TYPE" "$INTENSITY"
+  printf "${C_DIM}    stages: %d selected (from=%s to=%s)${C_RESET}\n\n" "${#sel[@]}" "$from" "$to"
 
   local missing=0
+
+  # core requirements
   check_tool python3 0 || missing=1
 
+  # check modules directory
+  if [ ! -d "$SCRIPT_DIR/modules" ]; then
+    printf "  ${C_R}[XX]${C_RESET} %-24s not found\n" "modules directory"
+    missing=1
+  else
+    local mod_count
+    mod_count="$(find "$SCRIPT_DIR/modules" -name '*.sh' | wc -l)"
+    printf "  ${C_G}[OK]${C_RESET} %-24s %d modules\n" "modules directory" "$mod_count"
+  fi
+
+  # check per-stage tools
   local need_whois=0 need_dns=0 need_fingerprint=0 need_subs=0 need_resolve=0
-  local need_subjack=0 need_dnsreaper=0 need_live=0 need_urls=0 need_ports=0 need_takeovers=0 need_web=0
+  local need_subjack=0 need_dnsreaper=0 need_live=0 need_urls=0 need_ports=0
+  local need_vuln=0 need_web=0 need_waf=0 need_screenshot=0
   for name in "${sel[@]}"; do
     case "$name" in
       whois) need_whois=1 ;;
@@ -285,39 +300,57 @@ preflight() {
       fingerprint) need_fingerprint=1 ;;
       subdomains) need_subs=1 ;;
       resolve) need_resolve=1 ;;
-      subjack) need_subjack=1 ;;
-      dnsreaper) need_dnsreaper=1 ;;
-      live) need_live=1 ;;
+      takeover_a) need_subjack=1 ;;
+      takeover_b) need_dnsreaper=1 ;;
+      live|screenshot) need_live=1; [ "$name" = "screenshot" ] && need_screenshot=1 ;;
       urls) need_urls=1 ;;
       ports) need_ports=1 ;;
-      takeovers) need_takeovers=1 ;;
+      vuln_scan) need_vuln=1 ;;
       webmisconfig) need_web=1 ;;
+      waf) need_waf=1 ;;
     esac
   done
 
   [ $need_whois -eq 1 ] && { check_tool whois 1 || true; }
   if [ $need_dns -eq 1 ]; then check_tool dig 1 || true; check_tool dnsrecon 1 || true; fi
-  [ $need_fingerprint -eq 1 ] && { check_tool whatweb 1 || true; }
-  if [ $need_subs -eq 1 ]; then check_tool subfinder 1 || true; check_tool amass 1 || true; check_tool curl 1 || true; check_tool jq 1 || true; fi
+  [ $need_fingerprint -eq 1 ] && { check_tool whatweb 1 || true; check_tool httpx 1 || true; }
+  if [ $need_subs -eq 1 ]; then
+    check_tool subfinder 1 || true
+    check_tool amass 1 || true
+    check_tool curl 1 || true
+    check_tool jq 1 || true
+    check_tool shuffledns 1 || true
+    check_tool puredns 1 || true
+  fi
   [ $need_resolve -eq 1 ] && { check_tool dnsx 1 || true; }
   [ $need_subjack -eq 1 ] && { check_tool subjack 1 || true; }
   if [ $need_dnsreaper -eq 1 ]; then
     check_tool dnsreaper 1 || true
     ensure_dnsreaper_venv || missing=1
   fi
+  [ $need_waf -eq 1 ] && { check_tool wafw00f 1 || true; }
   [ $need_live -eq 1 ] && { check_tool httpx 1 || true; }
-  if [ $need_urls -eq 1 ]; then check_tool gau 1 || true; check_tool waybackurls 1 || true; fi
+  if [ $need_screenshot -eq 1 ]; then
+    check_tool gowitness 1 || true
+    check_tool aquatone 1 || true
+  fi
+  if [ $need_urls -eq 1 ]; then
+    check_tool gau 1 || true
+    check_tool waybackurls 1 || true
+    check_tool katana 1 || true
+    check_tool hakrawler 1 || true
+  fi
   [ $need_ports -eq 1 ] && { check_tool nmap 1 || true; }
-  [ $need_takeovers -eq 1 ] && { check_tool nuclei 1 || true; }
+  [ $need_vuln -eq 1 ] && { check_tool nuclei 1 || true; }
   [ $need_web -eq 1 ] && { check_tool nikto 1 || true; }
 
   echo
   if [ $missing -eq 0 ]; then
-    printf "  ${C_G}[OK]${C_RESET} Preflight passed. Starting tool...\n\n"
+    printf "  ${C_G}[OK]${C_RESET} Preflight passed.\n\n"
     PREFLIGHT_OK=1
     return 0
   else
-    printf "  ${C_R}[XX]${C_RESET} Preflight found blocking issues. Fix them and retry.\n\n"
+    printf "  ${C_R}[XX]${C_RESET} Preflight found blocking issues.\n\n"
     PREFLIGHT_OK=0
     return 1
   fi
@@ -326,7 +359,6 @@ preflight() {
 # ---------- progress / stage tracking ----------
 
 stage_selected() {
-  # $1=index(1-based) $2=name $3=from $4=to $5=skip_csv
   local idx="$1" name="$2" from="$3" to="$4" skip="$5"
   [ "$idx" -lt "$from" ] && return 1
   [ "$idx" -gt "$to" ] && return 1
@@ -350,13 +382,10 @@ count_selected() {
 }
 
 parse_arg() {
-  # parse_arg <flag> <default> -- args...
   local flag="$1" def="$2"; shift 2
   local val="$def"
   while [ $# -gt 0 ]; do
-    if [ "$1" = "$flag" ]; then
-      val="${2:-$def}"; shift 2; continue
-    fi
+    if [ "$1" = "$flag" ]; then val="${2:-$def}"; shift 2; continue; fi
     shift
   done
   printf '%s' "$val"
@@ -364,22 +393,19 @@ parse_arg() {
 
 has_flag() {
   local flag="$1"; shift
-  while [ $# -gt 0 ]; do
-    [ "$1" = "$flag" ] && return 0
-    shift
-  done
+  while [ $# -gt 0 ]; do [ "$1" = "$flag" ] && return 0; shift; done
   return 1
 }
 
 pbar() {
-  local pct="$1" width=24 i filled empty
+  local pct="$1" width=28 i filled empty
   (( pct < 0 )) && pct=0
   (( pct > 100 )) && pct=100
   filled=$(( pct * width / 100 ))
   empty=$(( width - filled ))
   local bar=""
-  for ((i=0; i<filled; i++)); do bar+="#"; done
-  for ((i=0; i<empty; i++)); do bar+="."; done
+  for ((i=0; i<filled; i++)); do bar+="█"; done
+  for ((i=0; i<empty; i++)); do bar+="░"; done
   printf '[%s]' "$bar"
 }
 
@@ -391,12 +417,9 @@ run_recon() {
   local safe_target
   safe_target="$(echo "$target" | tr '/\\:' '_')"
   out="$(parse_arg "-o" "$safe_target" "${args[@]}")"
-  # also handle --out
-  local out2
-  out2="$(parse_arg "--out" "$out" "${args[@]}")"
-  out="$out2"
+  out="$(parse_arg "--out" "$out" "${args[@]}")"
   from="$(parse_arg "--from" "1" "${args[@]}")"
-  to="$(parse_arg "--to" "15" "${args[@]}")"
+  to="$(parse_arg "--to" "${#STAGES[@]}" "${args[@]}")"
   skip="$(parse_arg "--skip" "" "${args[@]}")"
 
   local total done_count pct
@@ -408,27 +431,25 @@ run_recon() {
 
   printf "\n${C_C}[*]${C_RESET} doo v%s | target: ${C_B}%s${C_RESET} | type: %s | intensity: %s\n" "$VERSION" "$target" "$SCAN_TYPE" "$INTENSITY"
   printf "${C_C}[*]${C_RESET} Output: %s\n" "$out"
-  printf "${C_C}[*]${C_RESET} Stages selected: %s (from=%s to=%s skip=%s)\n" "$total" "$from" "$to" "${skip:-none}"
-  printf "${C_C}[*]${C_RESET} Run log: %s\n" "$log"
+  printf "${C_C}[*]${C_RESET} Stages: %s (from=%s to=%s skip=%s)\n" "$total" "$from" "$to" "${skip:-none}"
+  printf "${C_C}[*]${C_RESET} Engine: modular (%d modules)\n" "${#STAGES[@]}"
+  printf "${C_C}[*]${C_RESET} Log: %s\n" "$log"
   printf "${C_DIM}    (raw output hidden; showing stage progress)${C_RESET}\n\n"
 
-  # mark which stages we care about
   local -a sel=()
   local name
   while IFS= read -r name; do [ -n "$name" ] && sel+=("$name"); done < <(selected_stages "$from" "$to" "$skip")
 
-  # snapshot pre-existing done state
   declare -A was_done=()
   for name in "${sel[@]}"; do
     if [ -f "$out/state/$name.done" ]; then was_done["$name"]=1; else was_done["$name"]=0; fi
   done
 
-  # launch backend
   bash "$RECON" "${args[@]}" >"$log" 2>&1 &
   local pid=$!
 
   declare -A reported=()
-  local current="" spin='|/-\' spin_i=0
+  local current="" spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' spin_i=0
 
   while kill -0 "$pid" 2>/dev/null; do
     done_count=0
@@ -437,11 +458,8 @@ run_recon() {
       if [ -f "$out/state/$name.done" ]; then
         done_count=$((done_count+1))
         if [ -z "${reported[$name]+x}" ]; then
-          # print completion for newly completed stage
-          local idx=0 j
-          for j in "${!STAGES[@]}"; do if [ "${STAGES[$j]}" = "$name" ]; then idx=$((j+1)); break; fi; done
           pct=$(( done_count * 100 / total ))
-          printf "\r${C_G}[+]${C_RESET} (%2d/%2d) %-18s %s %3d%%  done      \n" "$done_count" "$total" "$(stage_label "$name")" "$(pbar "$pct")" "$pct"
+          printf "\r${C_G}  ✓${C_RESET} (%2d/%2d) %-20s %s %3d%%\n" "$done_count" "$total" "$(stage_label "$name")" "$(pbar "$pct")" "$pct"
           reported["$name"]=1
         fi
       else
@@ -449,14 +467,11 @@ run_recon() {
       fi
     done
 
-    # show running stage
     if [ -n "$current" ]; then
-      local idx=0 j
-      for j in "${!STAGES[@]}"; do if [ "${STAGES[$j]}" = "$current" ]; then idx=$((j+1)); break; fi; done
       pct=$(( done_count * 100 / total ))
       local sc="${spin:$spin_i:1}"
-      spin_i=$(( (spin_i + 1) % 4 ))
-      printf "\r${C_Y}[*]${C_RESET} (%2d/%2d) %-18s %s %3d%%  running %s " "$((done_count+1))" "$total" "$(stage_label "$current")" "$(pbar "$pct")" "$pct" "$sc"
+      spin_i=$(( (spin_i + 1) % ${#spin} ))
+      printf "\r${C_Y}  %s${C_RESET} (%2d/%2d) %-20s %s %3d%% " "$sc" "$((done_count+1))" "$total" "$(stage_label "$current")" "$(pbar "$pct")" "$pct"
     fi
     sleep 1
   done
@@ -464,14 +479,13 @@ run_recon() {
   wait "$pid"
   local rc=$?
 
-  # final sweep for stages completed at the very end
   done_count=0
   for name in "${sel[@]}"; do
     if [ -f "$out/state/$name.done" ]; then
       done_count=$((done_count+1))
       if [ -z "${reported[$name]+x}" ]; then
         pct=$(( done_count * 100 / total ))
-        printf "\r${C_G}[+]${C_RESET} (%2d/%2d) %-18s %s %3d%%  done      \n" "$done_count" "$total" "$(stage_label "$name")" "$(pbar "$pct")" "$pct"
+        printf "\r${C_G}  ✓${C_RESET} (%2d/%2d) %-20s %s %3d%%\n" "$done_count" "$total" "$(stage_label "$name")" "$(pbar "$pct")" "$pct"
         reported["$name"]=1
       fi
     fi
@@ -480,11 +494,17 @@ run_recon() {
   pct=$(( done_count * 100 / total ))
   printf "\r%-80s\r" " "
   if [ $rc -eq 0 ]; then
-    printf "${C_G}[+]${C_RESET} Scan complete                         %s %3d%%\n" "$(pbar "$pct")" "$pct"
+    printf "${C_G}  ✓ Scan complete${C_RESET}                         %s %3d%%\n" "$(pbar "$pct")" "$pct"
   else
-    printf "${C_R}[-]${C_RESET} Scan exited with code %-3s             %s %3d%%\n" "$rc" "$(pbar "$pct")" "$pct"
-    printf "${C_Y}[!]${C_RESET} Last log lines:\n"
+    printf "${C_R}  ✗ Scan exited (code %d)${C_RESET}                 %s %3d%%\n" "$rc" "$(pbar "$pct")" "$pct"
+    printf "${C_Y}  ! Last log lines:${C_RESET}\n"
     tail -n 15 "$log" 2>/dev/null | sed 's/^/    /'
+  fi
+
+  # show risk score if available
+  if [ -f "$out/data/validated_findings.txt" ]; then
+    printf "\n${C_B}Risk Assessment:${C_RESET}\n"
+    head -3 "$out/data/validated_findings.txt" | sed 's/^/  /'
   fi
 
   printf "\n${C_B}Artifacts:${C_RESET}\n"
@@ -493,14 +513,11 @@ run_recon() {
   [ -f "$out/report.json" ] && printf "  - %s\n" "$out/report.json"
   [ -f "$out/logs/recon.log" ] && printf "  - %s\n" "$out/logs/recon.log"
   printf "  - %s\n" "$log"
-  printf "  - %s/\n" "$out/logs"
   return $rc
 }
 
 ensure_target() {
-  if [ -z "$TARGET" ]; then
-    set_target
-  fi
+  if [ -z "$TARGET" ]; then set_target; fi
   [ -n "$TARGET" ]
 }
 
@@ -508,7 +525,6 @@ set_target() {
   banner
   printf "${C_B}Set Target${C_RESET}\n\n"
   settings_bar
-  printf "  ${C_DIM}Type controls how you input the target (web URL / IP / auto).${C_RESET}\n\n"
   local t
   case "$SCAN_TYPE" in
     web) t="$(prompt "Web URL (e.g. https://example.com)")" ;;
@@ -548,15 +564,17 @@ set_intensity() {
   banner
   printf "${C_B}Scan Intensity${C_RESET}\n\n"
   settings_bar
-  printf "  ${C_B}1)${C_RESET} quick   ${C_DIM}- stages 1-5,10,15 (fast/light)${C_RESET}\n"
-  printf "  ${C_B}2)${C_RESET} normal  ${C_DIM}- all stages 1-15 (default)${C_RESET}\n"
-  printf "  ${C_B}3)${C_RESET} insane  ${C_DIM}- all stages 1-15 + force rerun${C_RESET}\n\n"
+  printf "  ${C_B}1)${C_RESET} quick   ${C_DIM}- core stages only (fast recon)${C_RESET}\n"
+  printf "  ${C_B}2)${C_RESET} normal  ${C_DIM}- all stages 1-20 (default)${C_RESET}\n"
+  printf "  ${C_B}3)${C_RESET} deep    ${C_DIM}- all stages + API sources + brute-force${C_RESET}\n"
+  printf "  ${C_B}4)${C_RESET} insane  ${C_DIM}- all stages + force rerun everything${C_RESET}\n\n"
   printf "  ${C_B}Select${C_RESET}: "
   local c; read -r c
   case "$c" in
     1|quick)  INTENSITY="quick" ;;
     2|normal) INTENSITY="normal" ;;
-    3|insane) INTENSITY="insane" ;;
+    3|deep)   INTENSITY="deep" ;;
+    4|insane) INTENSITY="insane" ;;
     *) printf '%sUnchanged.%s\n' "$C_Y" "$C_RESET"; pause; return ;;
   esac
   printf '%sIntensity:%s %s\n' "$C_G" "$C_RESET" "$INTENSITY"
@@ -564,16 +582,18 @@ set_intensity() {
 }
 
 build_intensity_args() {
-  local from=1 to=15 skip="" force=0
+  local from=1 to=${#STAGES[@]} skip="" force=0
   case "$INTENSITY" in
     quick)
-      from=1; to=15
-      skip="subjack,dnsreaper,merge_takeover,takeover_proof,urls,ports,takeovers,webmisconfig"
+      from=1; to=${#STAGES[@]}
+      skip="wildcard,waf,takeover_a,takeover_b,merge_takeover,takeover_proof,screenshot,js_extract,vuln_scan,webmisconfig,validate"
       ;;
     normal)
-      from=1; to=15 ;;
+      from=1; to=${#STAGES[@]} ;;
+    deep)
+      from=1; to=${#STAGES[@]} ;;
     insane)
-      from=1; to=15; force=1 ;;
+      from=1; to=${#STAGES[@]}; force=1 ;;
   esac
   printf '%s\n%s\n%s\n%s\n' "$from" "$to" "$skip" "$force"
 }
@@ -607,9 +627,6 @@ menu_run() {
   fi
 
   printf "\n  ${C_DIM}Plan: target=%s type=%s intensity=%s${C_RESET}\n" "$TARGET" "$SCAN_TYPE" "$INTENSITY"
-  local _dskip="" _sn
-  if [ -n "${skip:-}" ]; then IFS=',' read -ra _sk <<< "$skip"; for _sn in "${_sk[@]}"; do [ -n "$_dskip" ] && _dskip+=", "; _dskip+="$(stage_label "$_sn")"; done; fi
-  printf "  ${C_DIM}Stages: %s-%s%s${C_RESET}\n" "${from:-1}" "${to:-15}" "${_dskip:+  skip: $_dskip}"
   if ! confirm "Start scan?" "y"; then pause; return; fi
   echo
   preflight "$from" "$to" "$skip" || { pause; return; }
@@ -625,7 +642,7 @@ menu_range() {
   ensure_target || { pause; return; }
   local from to out
   from="$(prompt "From stage" "1")"
-  to="$(prompt "To stage" "15")"
+  to="$(prompt "To stage" "${#STAGES[@]}")"
   out="$(prompt "Output dir (blank=auto)" "")"
   local -a extra=(--from "$from" --to "$to")
   [ -n "$out" ] && extra+=(-o "$out")
@@ -642,7 +659,7 @@ menu_pick() {
   settings_bar
   show_stages
   ensure_target || { pause; return; }
-  printf "${C_DIM}Enter stage numbers comma-separated (e.g. 4,5,6,7,8)${C_RESET}\n"
+  printf "${C_DIM}Enter stage numbers comma-separated (e.g. 1,3,4,5,12,17,20)${C_RESET}\n"
   local picks out
   picks="$(prompt "Stages")"
   [ -z "$picks" ] && { printf '%sNo stages selected.%s\n' "$C_R" "$C_RESET"; pause; return; }
@@ -669,14 +686,6 @@ menu_pick() {
   [ -n "$skip" ] && extra+=(--skip "$skip")
   [ -n "$out" ] && extra+=(-o "$out")
   confirm "Force re-run done stages?" "n" && extra+=(--force)
-  printf "${C_DIM}Resolved: stages %s-%s" "$min" "$max"
-  if [ -n "$skip" ]; then
-    local _dskip="" _sn
-    IFS=',' read -ra _sk <<< "$skip"
-    for _sn in "${_sk[@]}"; do [ -n "$_dskip" ] && _dskip+=", "; _dskip+="$(stage_label "$_sn")"; done
-    printf " (skip: %s)" "$_dskip"
-  fi
-  printf "${C_RESET}\n"
   echo
   preflight "$min" "$max" "$skip" || { pause; return; }
   run_recon "$TARGET" "${extra[@]}"
@@ -693,7 +702,7 @@ menu_resume() {
   local -a extra=()
   [ -n "$out" ] && extra+=(-o "$out")
   echo
-  preflight 1 15 "" || { pause; return; }
+  preflight 1 ${#STAGES[@]} "" || { pause; return; }
   run_recon "$TARGET" "${extra[@]}"
   pause
 }
@@ -703,41 +712,81 @@ menu_status() {
   printf "${C_B}Scan Status${C_RESET}\n\n"
   settings_bar
   local out
-  out="$(prompt "Output dir" "${TARGET:+recon_$TARGET}")"
+  out="$(prompt "Output dir" "${TARGET:+$TARGET}")"
   [ -z "$out" ] && { pause; return; }
   if [ ! -d "$out/state" ]; then
     printf '%sNo state found at:%s %s\n' "$C_R" "$C_RESET" "$out/state"
     pause; return
   fi
-  printf "\n  ${C_B}%-4s %-20s %s${C_RESET}\n" "#" "Stage" "Status"
+  printf "\n  ${C_B}%-4s %-22s %s${C_RESET}\n" "#" "Stage" "Status"
   local i name done_n=0
   for i in "${!STAGES[@]}"; do
     name="${STAGES[$i]}"
     if [ -f "$out/state/$name.done" ]; then
-      printf "  %2d  %-20s ${C_G}done${C_RESET}\n" "$((i+1))" "$(stage_label "$name")"
+      printf "  %2d  %-22s ${C_G}✓ done${C_RESET}\n" "$((i+1))" "$(stage_label "$name")"
       done_n=$((done_n+1))
     else
-      printf "  %2d  %-20s ${C_DIM}pending${C_RESET}\n" "$((i+1))" "$(stage_label "$name")"
+      printf "  %2d  %-22s ${C_DIM}○ pending${C_RESET}\n" "$((i+1))" "$(stage_label "$name")"
     fi
   done
   local pct=$(( done_n * 100 / ${#STAGES[@]} ))
   printf "\n  Progress: %s %d%% (%d/%d)\n" "$(pbar "$pct")" "$pct" "$done_n" "${#STAGES[@]}"
-  [ -f "$out/report.md" ] && printf "  Report: %s/report.md\n" "$out"
+
+  # show risk score if available
+  if [ -f "$out/data/validated_findings.txt" ]; then
+    printf "\n  ${C_B}Risk Assessment:${C_RESET}\n"
+    head -3 "$out/data/validated_findings.txt" | sed 's/^/    /'
+  fi
+
+  [ -f "$out/report.md" ] && printf "\n  Report: %s/report.md\n" "$out"
   [ -f "$out/report.html" ] && printf "  HTML:   %s/report.html\n" "$out"
   [ -f "$out/report.json" ] && printf "  JSON:   %s/report.json\n" "$out"
-  [ -d "$out/logs" ] && printf "  Logs:   %s/logs/\n" "$out"
   pause
 }
 
-menu_list() {
+menu_config() {
   banner
-  printf "${C_B}Stages${C_RESET}\n\n"
-  show_stages
+  printf "${C_B}Configuration${C_RESET}\n\n"
+  local conf_file=""
+  if [ -f "$HOME/.config/doo/doo.conf" ]; then
+    conf_file="$HOME/.config/doo/doo.conf"
+  elif [ -f "$SCRIPT_DIR/config/doo.conf" ]; then
+    conf_file="$SCRIPT_DIR/config/doo.conf"
+  fi
+
+  if [ -n "$conf_file" ]; then
+    printf "  ${C_B}Config file:${C_RESET} %s\n\n" "$conf_file"
+    printf "  ${C_B}API Keys:${C_RESET}\n"
+    printf "    SecurityTrails: %s\n" "${SECURITYTRAILS_API_KEY:+configured}"
+    printf "    Shodan:         %s\n" "${SHODAN_API_KEY:+configured}"
+    printf "    VirusTotal:     %s\n" "${VIRUSTOTAL_API_KEY:+configured}"
+    printf "    Chaos:          %s\n" "${CHAOS_API_KEY:+configured}"
+    printf "    GitHub:         %s\n" "${GITHUB_TOKEN:+configured}"
+    printf "\n  ${C_B}Settings:${C_RESET}\n"
+    printf "    Threads:        %s\n" "${THREADS:-50}"
+    printf "    DNS Threads:    %s\n" "${DNS_THREADS:-100}"
+    printf "    Max Parallel:   %s\n" "${MAX_PARALLEL:-4}"
+    printf "    Resolvers:      %s\n" "${RESOLVERS:-8.8.8.8,8.8.4.4,1.1.1.1}"
+    printf "    Wordlist:       %s\n" "${WORDLIST:-<none>}"
+    echo
+    printf "  ${C_DIM}Edit %s to configure API keys and settings.${C_RESET}\n" "$conf_file"
+    printf "  ${C_DIM}Or copy to ~/.config/doo/doo.conf for user-level config.${C_RESET}\n"
+  else
+    printf "  ${C_Y}No config file found.${C_RESET}\n"
+    printf "  ${C_DIM}Create config/doo.conf or ~/.config/doo/doo.conf${C_RESET}\n"
+  fi
   pause
 }
 
 main_menu() {
   need_recon
+  # load config
+  if [ -f "$HOME/.config/doo/doo.conf" ]; then
+    source "$HOME/.config/doo/doo.conf"
+  elif [ -f "$SCRIPT_DIR/config/doo.conf" ]; then
+    source "$SCRIPT_DIR/config/doo.conf"
+  fi
+
   while true; do
     banner
     settings_bar
@@ -749,13 +798,14 @@ main_menu() {
     printf "  ${C_B}SETTINGS${C_RESET}\n"
     printf "  ${C_B}5)${C_RESET} Set target\n"
     printf "  ${C_B}6)${C_RESET} Set scan type     ${C_DIM}(auto/web/ip)${C_RESET}\n"
-    printf "  ${C_B}7)${C_RESET} Set intensity     ${C_DIM}(quick/normal/insane)${C_RESET}\n\n"
+    printf "  ${C_B}7)${C_RESET} Set intensity     ${C_DIM}(quick/normal/deep/insane)${C_RESET}\n"
+    printf "  ${C_B}8)${C_RESET} Configuration     ${C_DIM}(API keys, threads, etc.)${C_RESET}\n\n"
     printf "  ${C_B}INFO${C_RESET}\n"
-    printf "  ${C_B}8)${C_RESET} Show stages\n"
-    printf "  ${C_B}9)${C_RESET} Check scan status\n"
-    printf "  ${C_B}10)${C_RESET} Verify tools / modules (preflight)\n"
-    printf "  ${C_B}h)${C_RESET} Help / about\n"
-    printf "  ${C_B}0)${C_RESET} Exit\n\n"
+    printf "  ${C_B}9)${C_RESET}  Show stages (%d total)\n" "${#STAGES[@]}"
+    printf "  ${C_B}10)${C_RESET} Check scan status\n"
+    printf "  ${C_B}11)${C_RESET} Verify tools / modules (preflight)\n"
+    printf "  ${C_B}h)${C_RESET}  Help / about\n"
+    printf "  ${C_B}0)${C_RESET}  Exit\n\n"
     printf "  ${C_B}doo>${C_RESET} "
     local choice
     read -r choice
@@ -767,10 +817,11 @@ main_menu() {
       5) set_target ;;
       6) set_type ;;
       7) set_intensity ;;
-      8) menu_list ;;
-      9) menu_status ;;
-      10|check) banner; printf "${C_B}Preflight Check${C_RESET}\n\n"; settings_bar; preflight 1 15 ""; pause ;;
-      h|H|help) banner; bash "$RECON" --help 2>/dev/null || true; echo; printf "  ${C_DIM}doo is a menu-driven CLI recon GUI.${C_RESET}\n"; pause ;;
+      8) menu_config ;;
+      9) banner; printf "${C_B}Stages (${#STAGES[@]} total)${C_RESET}\n\n"; show_stages; pause ;;
+      10) menu_status ;;
+      11|check) banner; printf "${C_B}Preflight Check${C_RESET}\n\n"; settings_bar; preflight 1 ${#STAGES[@]} ""; pause ;;
+      h|H|help) banner; bash "$RECON" --help 2>/dev/null || true; echo; printf "  ${C_DIM}doo v$VERSION — modular DNS recon orchestrator${C_RESET}\n"; pause ;;
       0|q|Q|exit) printf "\n${C_DIM}bye.${C_RESET}\n"; exit 0 ;;
       "") ;;
       *) printf "${C_R}Invalid option.${C_RESET}\n"; sleep 1 ;;
@@ -784,9 +835,9 @@ if [ $# -gt 0 ]; then
     -h|--help)
       banner
       printf "Usage:\n"
-      printf "  doo                        Interactive menu (CLI GUI)\n"
+      printf "  doo                        Interactive menu\n"
       printf "  doo <target> [options]     Run with stage progress UI\n"
-      printf "  doo --check                Verify modules\n"
+      printf "  doo --check                Verify modules/tools\n"
       printf "  doo --list                 List stages\n\n"
       printf "Options:\n"
       printf "  -o, --out DIR      Output directory (default: <target>)\n"
@@ -794,13 +845,17 @@ if [ $# -gt 0 ]; then
       printf "      --to N         Stop after stage N (inclusive)\n"
       printf "      --skip a,b     Comma-separated stage names to skip\n"
       printf "      --force        Re-run stages even if marked done\n"
-      printf "      --list         List stages\n"
-      printf "  -q, --quiet        Less console output\n"
-      printf "  -h, --help         Show this help\n\n"
-      printf "Stages:\n"
+      printf "  -c, --config FILE  Config file\n"
+      printf "  -q, --quiet        Less console output\n\n"
+      printf "Stages (%d total):\n" "${#STAGES[@]}"
       for i in "${!STAGES[@]}"; do
         printf "  %2d  %s\n" "$((i+1))" "$(stage_label "${STAGES[$i]}")"
       done
+      printf "\nIntensity profiles:\n"
+      printf "  quick  - core stages (fast recon)\n"
+      printf "  normal - all 20 stages (default)\n"
+      printf "  deep   - all stages + API sources\n"
+      printf "  insane - all stages + force rerun\n"
       exit 0
       ;;
     --list)
@@ -811,15 +866,20 @@ if [ $# -gt 0 ]; then
       ;;
     --check)
       need_recon
-      preflight 1 15 ""
+      # load config
+      [ -f "$HOME/.config/doo/doo.conf" ] && source "$HOME/.config/doo/doo.conf"
+      [ -f "$SCRIPT_DIR/config/doo.conf" ] && source "$SCRIPT_DIR/config/doo.conf"
+      preflight 1 ${#STAGES[@]} ""
       exit $?
       ;;
     *)
       need_recon
+      # load config
+      [ -f "$HOME/.config/doo/doo.conf" ] && source "$HOME/.config/doo/doo.conf"
+      [ -f "$SCRIPT_DIR/config/doo.conf" ] && source "$SCRIPT_DIR/config/doo.conf"
       TARGET="$(normalize_target "$1")"
       shift
-      # determine selected range for preflight
-      _from="$(parse_arg --from 1 "$@")"; _to="$(parse_arg --to 15 "$@")"; _skip="$(parse_arg --skip "" "$@")"
+      _from="$(parse_arg --from 1 "$@")"; _to="$(parse_arg --to ${#STAGES[@]} "$@")"; _skip="$(parse_arg --skip "" "$@")"
       preflight "$_from" "$_to" "$_skip" || exit 1
       run_recon "$TARGET" "$@"
       exit $?

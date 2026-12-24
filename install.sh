@@ -67,12 +67,33 @@ ensure_path_line() {
 }
 
 install_doo() {
-  log "Installing doo..."
-  mkdir -p "$BIN_DIR" "$SHARE_DIR"
+  log "Installing doo v2.0 (modular engine)..."
+  mkdir -p "$BIN_DIR" "$SHARE_DIR" "$SHARE_DIR/lib" "$SHARE_DIR/modules" "$SHARE_DIR/config"
+
+  # core files
   install -m 0755 "$SRC_DIR/doo" "$SHARE_DIR/doo"
   install -m 0755 "$SRC_DIR/recon.sh" "$SHARE_DIR/recon.sh"
+
+  # library
+  install -m 0644 "$SRC_DIR/lib/core.sh" "$SHARE_DIR/lib/core.sh"
+
+  # config
+  install -m 0644 "$SRC_DIR/config/doo.conf" "$SHARE_DIR/config/doo.conf"
+
+  # modules
+  for mod in "$SRC_DIR"/modules/*.sh; do
+    install -m 0644 "$mod" "$SHARE_DIR/modules/$(basename "$mod")"
+  done
+
   ln -sf "$SHARE_DIR/doo" "$BIN_DIR/doo"
-  ok "Installed: $BIN_DIR/doo"
+  ok "Installed: $BIN_DIR/doo ($(ls "$SHARE_DIR/modules/"*.sh 2>/dev/null | wc -l) modules)"
+
+  # create user config dir
+  mkdir -p "$HOME/.config/doo"
+  if [ ! -f "$HOME/.config/doo/doo.conf" ]; then
+    cp "$SHARE_DIR/config/doo.conf" "$HOME/.config/doo/doo.conf"
+    ok "Config template: ~/.config/doo/doo.conf"
+  fi
 
   if [ "$SYSTEM_WIDE" = "1" ]; then
     if [ -n "$SUDO" ] || [ "$(id -u)" -eq 0 ]; then
@@ -88,11 +109,11 @@ install_doo() {
 install_apt_deps() {
   local pkgs=(
     python3 python3-venv python3-pip git curl jq dnsutils whois
-    nmap whatweb nikto dnsrecon amass golang-go
+    nmap whatweb nikto dnsrecon amass golang-go wafw00f
   )
   log "Installing system packages (apt)..."
   $SUDO apt update
-  $SUDO apt install -y "${pkgs[@]}"
+  $SUDO apt install -y "${pkgs[@]}" || warn "some packages may not be available"
   ok "System packages installed"
 }
 
@@ -104,13 +125,42 @@ install_go_tools() {
   mkdir -p "$GO_BIN"
   export GOBIN="$GO_BIN"
   log "Installing Go tools to $GO_BIN..."
-  local pkg
-  for pkg in     github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest     github.com/projectdiscovery/dnsx/cmd/dnsx@latest     github.com/projectdiscovery/httpx/cmd/httpx@latest     github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest     github.com/lc/gau/v2/cmd/gau@latest     github.com/tomnomnom/waybackurls@latest     github.com/haccer/subjack@latest
-  do
-    log "go install $(basename "${pkg%@*}")..."
-    go install -v "$pkg" || warn "failed to install $pkg"
+
+  local -a go_packages=(
+    "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest"
+    "github.com/projectdiscovery/dnsx/cmd/dnsx@latest"
+    "github.com/projectdiscovery/httpx/cmd/httpx@latest"
+    "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"
+    "github.com/projectdiscovery/katana/cmd/katana@latest"
+    "github.com/projectdiscovery/shuffledns/cmd/shuffledns@latest"
+    "github.com/projectdiscovery/asnmap/cmd/asnmap@latest"
+    "github.com/lc/gau/v2/cmd/gau@latest"
+    "github.com/tomnomnom/waybackurls@latest"
+    "github.com/haccer/subjack@latest"
+    "github.com/hakluke/hakrawler@latest"
+    "github.com/sensepost/gowitness@latest"
+  )
+
+  for pkg in "${go_packages[@]}"; do
+    local name
+    name="$(basename "${pkg%@*}")"
+    log "go install $name..."
+    go install -v "$pkg" 2>/dev/null || warn "failed to install $pkg"
   done
   ok "Go tools install step finished"
+}
+
+install_pip_tools() {
+  if ! have pip3 && ! have pip; then
+    warn "pip not found; skipping pip-based tools"
+    return 0
+  fi
+  local pip_cmd="pip3"
+  have pip3 || pip_cmd="pip"
+
+  log "Installing pip tools..."
+  $pip_cmd install --user wafw00f 2>/dev/null || warn "wafw00f pip install failed"
+  ok "Pip tools installed"
 }
 
 install_dnsreaper() {
@@ -140,8 +190,7 @@ install_dnsreaper() {
 
 verify_tools() {
   log "Verifying installation..."
-  local missing=0
-  local cmd
+  local missing=0 optional_missing=0
 
   if have doo; then
     ok "command: doo -> $(command -v doo)"
@@ -149,43 +198,73 @@ verify_tools() {
     warn "command not found in PATH: doo (open a new terminal or export PATH=\"$BIN_DIR:\$PATH\")"
   fi
 
-  for cmd in python3 whois dig dnsrecon whatweb subfinder amass curl jq dnsx httpx gau waybackurls nmap nuclei nikto; do
-    if have "$cmd"; then
-      ok "tool: $cmd"
-    else
-      warn "missing: $cmd"
-      missing=1
-    fi
+  echo
+  log "Core tools:"
+  for cmd in python3 curl jq dig whois; do
+    if have "$cmd"; then ok "  $cmd"; else warn "  missing: $cmd"; missing=1; fi
   done
 
+  echo
+  log "Subdomain enumeration:"
+  for cmd in subfinder amass shuffledns puredns; do
+    if have "$cmd"; then ok "  $cmd"; else warn "  missing: $cmd (optional)"; optional_missing=1; fi
+  done
+
+  echo
+  log "Resolution & probing:"
+  for cmd in dnsx httpx; do
+    if have "$cmd" || have httpx-toolkit; then ok "  $cmd"; else warn "  missing: $cmd"; missing=1; fi
+  done
+
+  echo
+  log "Scanning:"
+  for cmd in nmap nuclei nikto wafw00f; do
+    if have "$cmd"; then ok "  $cmd"; else warn "  missing: $cmd (optional)"; optional_missing=1; fi
+  done
+
+  echo
+  log "URL collection & crawling:"
+  for cmd in gau waybackurls katana hakrawler; do
+    if have "$cmd"; then ok "  $cmd"; else warn "  missing: $cmd (optional)"; optional_missing=1; fi
+  done
+
+  echo
+  log "Screenshot:"
+  for cmd in gowitness aquatone; do
+    if have "$cmd"; then ok "  $cmd"; else warn "  missing: $cmd (optional)"; optional_missing=1; fi
+  done
+
+  echo
+  log "Takeover detection:"
   if [ -x "${SUBJACK_BIN:-$HOME/go/bin/subjack}" ] || have subjack; then
-    ok "tool: subjack"
+    ok "  subjack"
   else
-    warn "missing: subjack"
-    missing=1
+    warn "  missing: subjack (optional)"
+    optional_missing=1
   fi
 
   if [ -f "$DNSREAPER_DIR/main.py" ] && [ -x "$DNSREAPER_DIR/venv/bin/python" ]; then
     if "$DNSREAPER_DIR/venv/bin/python" -c "import dns, requests" >/dev/null 2>&1; then
-      ok "tool: dnsreaper (venv ready)"
+      ok "  dnsreaper (venv ready)"
     else
-      warn "dnsreaper venv missing deps"
-      missing=1
+      warn "  dnsreaper venv missing deps"
     fi
   else
-    warn "missing: dnsreaper"
-    missing=1
+    warn "  missing: dnsreaper (optional)"
+    optional_missing=1
   fi
 
+  echo
   if [ "$missing" -eq 0 ]; then
-    ok "Verification passed"
+    ok "Core verification passed"
+    [ "$optional_missing" -eq 1 ] && warn "Some optional tools are missing (the tool will work without them)"
   else
-    warn "Verification finished with missing tools (see above)"
+    warn "Verification finished with missing core tools"
   fi
 
   if have doo; then
     echo
-    log "doo preflight:"
+    log "Running doo preflight..."
     doo --check || true
   fi
 }
@@ -197,9 +276,10 @@ if [ "$WITH_DEPS" -eq 1 ]; then
   if have apt; then
     install_apt_deps
   else
-    warn "apt not found; install system packages manually (python3 git curl jq dnsutils whois nmap whatweb nikto dnsrecon amass golang-go)"
+    warn "apt not found; install system packages manually"
   fi
   install_go_tools
+  install_pip_tools
   install_dnsreaper
 else
   log "Skipping dependency install (--no-deps)"
